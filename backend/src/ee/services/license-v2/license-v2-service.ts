@@ -10,6 +10,7 @@ import {
   TCatalogProduct,
   TCheckoutLineItem,
   TEntitlementOrg,
+  TSubscriptionPreviewPayload,
   TSubscriptionResponse
 } from "@app/services/license-client/license-client-types";
 import { TOrgDALFactory } from "@app/services/org/org-dal";
@@ -23,12 +24,17 @@ import {
   BillingV2Entitlement,
   BillingV2Model,
   BillingV2Overview,
+  BillingV2Preview,
   BillingV2SubState,
   TAddBillingV2PaymentMethodDTO,
+  TAddBillingV2ProductDTO,
+  TBillingV2SubscriptionLifecycleDTO,
   TCreateBillingV2CheckoutSessionDTO,
   TCreateBillingV2PortalSessionDTO,
   TGetBillingV2CatalogDTO,
-  TGetBillingV2OverviewDTO
+  TGetBillingV2OverviewDTO,
+  TPreviewBillingV2ChangeDTO,
+  TRemoveBillingV2ProductDTO
 } from "./license-v2-types";
 
 type TLicenseV2ServiceFactoryDep = {
@@ -39,12 +45,18 @@ type TLicenseV2ServiceFactoryDep = {
   licenseClient: Pick<
     TLicenseClientFactory,
     | "getEntitlements"
+    | "invalidateEntitlements"
     | "getCatalog"
     | "getSubscription"
     | "getCloudPlan"
     | "getBillingProfile"
     | "createCheckout"
     | "createPortal"
+    | "previewSubscriptionChange"
+    | "addSubscriptionItems"
+    | "removeSubscriptionItem"
+    | "cancelSubscription"
+    | "resumeSubscription"
   >;
 };
 
@@ -265,21 +277,54 @@ export const licenseV2ServiceFactory = ({
   const buildEntitlements = async (org: TEntitlementOrg, subscription: TSubscriptionResponse | null) => {
     const entitlements: Record<string, BillingV2Entitlement> = {};
 
+    // Dimension nouns (the unit a limit counts, e.g. "certificate") live on the catalog, keyed by
+    // dimension. Only fetch it when a subscription item actually carries a limit to name.
+    const nounByDimension = new Map<string, string>();
+    const hasLimits = Boolean(subscription?.items.some((item) => Object.keys(item.limits).length > 0));
+    if (hasLimits) {
+      try {
+        const catalog = await licenseClient.getCatalog();
+        catalog?.products.forEach((product) => {
+          product.dimensions.forEach((dimension) => {
+            nounByDimension.set(`${product.id}:${dimension.key}`, dimension.noun);
+          });
+        });
+      } catch (error) {
+        logger.error(error, `billing-v2: failed to read catalog for entitlement units [orgId=${org.id}]`);
+      }
+    }
+
     if (subscription) {
       subscription.items.forEach((item) => {
-        const quantityValues = Object.values(item.quantities);
+        // Surface one dimension's used count, limit, and noun together so the rendered
+        // "{used} / {limit} {unit}" always describes the same thing. "Most constraining" = the
+        // highest utilization (closest to, or furthest past, its cap), i.e. the limit the customer
+        // is likeliest to hit. Each limit is paired with its OWN quantity; taking Math.max across all
+        // quantities could otherwise report a different dimension's count than the resolved unit.
         let used = 0;
-        if (quantityValues.length > 0) {
-          used = Math.max(...quantityValues);
-        }
-
-        const limitValues = Object.values(item.limits);
         let limit: number | null = null;
-        if (limitValues.length > 0) {
-          limit = Math.max(...limitValues);
+        let limitKey: string | null = null;
+        let highestUtilization = -1;
+        // Plain for-of (not forEach): assignments inside a closure don't refine the outer
+        // variable's type, so after a forEach TS still sees limitKey as null and the `limitKey ?`
+        // branch below collapses to `never`. A same-scope loop lets control-flow keep it string|null.
+        for (const [key, dimensionLimit] of Object.entries(item.limits)) {
+          const dimensionUsed = item.quantities[key] ?? 0;
+          // An unlimited (<= 0) cap can't be "hit"; only a positive cap yields a real ratio.
+          const utilization =
+            // eslint-disable-next-line no-nested-ternary
+            dimensionLimit > 0 ? dimensionUsed / dimensionLimit : dimensionUsed > 0 ? Infinity : 0;
+          if (limitKey === null || utilization > highestUtilization) {
+            highestUtilization = utilization;
+            used = dimensionUsed;
+            limit = dimensionLimit;
+            limitKey = key;
+          }
         }
 
-        entitlements[item.productId] = { entitled: true, used, limit };
+        const unit = limitKey ? (nounByDimension.get(`${item.productId}:${limitKey}`) ?? null) : null;
+
+        entitlements[item.productId] = { entitled: true, used, limit, unit };
       });
     }
 
@@ -374,7 +419,12 @@ export const licenseV2ServiceFactory = ({
       const profile = await licenseClient.getBillingProfile(orgId);
       if (profile) {
         payment = profile.payment;
-        billingDetails = profile.billingDetails;
+        // name/email/address/taxIds pass straight through (address keeps its nullable sub-fields;
+        // the UI drops blank lines). The ?? null just normalizes an absent address to null, and any
+        // extra license-server keys the spread carries are stripped by the response schema.
+        billingDetails = profile.billingDetails
+          ? { ...profile.billingDetails, address: profile.billingDetails.address ?? null }
+          : null;
         invoices = profile.invoices.map((invoice) => ({
           id: invoice.id,
           number: invoice.number,
@@ -475,6 +525,93 @@ export const licenseV2ServiceFactory = ({
     return openPortal(orgId, returnPath);
   };
 
+  // Resolve a catalog product id + cadence into the license-server line items, shared by the
+  // preview and add paths so both price the same way checkout does.
+  const resolveAddItems = async (productId: string, cadence?: "monthly" | "annual"): Promise<TCheckoutLineItem[]> => {
+    const catalog = await licenseClient.getCatalog();
+    const product = catalog?.products.find((candidate) => candidate.id === productId);
+    if (!product) {
+      throw new NotFoundError({ message: `Product with ID '${productId}' not found` });
+    }
+    const items = buildCheckoutItems(product, normalizeCadence(cadence));
+    if (!items) {
+      throw new BadRequestError({ message: "This product is not available for self-serve checkout" });
+    }
+    return items;
+  };
+
+  // Preview the proration impact of adding or removing a product before it is committed, so the UI
+  // can show an explicit confirmation. Amounts come back as dollars (cents / 100) to match overview.
+  const previewChange = async ({
+    orgId,
+    actor,
+    addProductId,
+    cadence,
+    removeProductId
+  }: TPreviewBillingV2ChangeDTO): Promise<{ preview: BillingV2Preview }> => {
+    await ensureManageBilling(orgId, actor);
+    if (!addProductId && !removeProductId) {
+      throw new BadRequestError({ message: "Provide a product to add or remove" });
+    }
+
+    const payload: TSubscriptionPreviewPayload = {};
+    if (addProductId) {
+      payload.add = await resolveAddItems(addProductId, cadence);
+    }
+    if (removeProductId) {
+      payload.remove = [removeProductId];
+    }
+
+    const preview = await licenseClient.previewSubscriptionChange(orgId, payload);
+    return {
+      preview: {
+        currency: preview.currency,
+        prorationAmount: centsToDollars(preview.prorationAmount),
+        nextInvoiceTotal: centsToDollars(preview.nextInvoiceTotal),
+        nextRecurringTotal: centsToDollars(preview.nextRecurringTotal),
+        prorationDate: preview.prorationDate,
+        lines: preview.lines.map((line) => ({
+          description: line.description,
+          amount: centsToDollars(line.amount),
+          proration: line.proration
+        }))
+      }
+    };
+  };
+
+  // Add a product to an existing active subscription (clears any scheduled cancel server-side). The
+  // first-purchase / no-subscription path stays on checkoutSession, which opens Stripe Checkout.
+  const addProduct = async ({ orgId, actor, productId, cadence }: TAddBillingV2ProductDTO) => {
+    await ensureManageBilling(orgId, actor);
+    const items = await resolveAddItems(productId, cadence);
+    const result = await licenseClient.addSubscriptionItems(orgId, { items });
+    await licenseClient.invalidateEntitlements(orgId);
+    return { subscriptionId: result.subscriptionId };
+  };
+
+  // Remove a single product from a multi-product subscription, the operation the Stripe Customer
+  // Portal cannot do. The license server prorates at commit time (Stripe default = now).
+  const removeProduct = async ({ orgId, actor, productId }: TRemoveBillingV2ProductDTO) => {
+    await ensureManageBilling(orgId, actor);
+    const result = await licenseClient.removeSubscriptionItem(orgId, productId);
+    await licenseClient.invalidateEntitlements(orgId);
+    return { subscriptionId: result.subscriptionId };
+  };
+
+  const cancelSubscription = async ({ orgId, actor }: TBillingV2SubscriptionLifecycleDTO) => {
+    await ensureManageBilling(orgId, actor);
+    const result = await licenseClient.cancelSubscription(orgId);
+    await licenseClient.invalidateEntitlements(orgId);
+    return { subscriptionId: result.subscriptionId };
+  };
+
+  const resumeSubscription = async ({ orgId, actor }: TBillingV2SubscriptionLifecycleDTO) => {
+    await ensureManageBilling(orgId, actor);
+    const result = await licenseClient.resumeSubscription(orgId);
+    await licenseClient.invalidateEntitlements(orgId);
+    return { subscriptionId: result.subscriptionId };
+  };
+
   return {
     // Billing surface (portal, checkout, overview) goes live only at full v2 cutover, not during read-compare.
     isEnabled: () => envConfig.LICENSE_SERVER_V2_MODE === "on",
@@ -482,6 +619,11 @@ export const licenseV2ServiceFactory = ({
     getCatalog,
     portalSession,
     checkoutSession,
-    addPaymentMethod
+    addPaymentMethod,
+    previewChange,
+    addProduct,
+    removeProduct,
+    cancelSubscription,
+    resumeSubscription
   };
 };

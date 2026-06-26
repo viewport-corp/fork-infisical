@@ -65,6 +65,8 @@ export type BillingV2Entitlement = {
   entitled: boolean;
   limit?: number | null;
   used?: number;
+  // Singular noun for the limited dimension (e.g. "certificate"); rendered, pluralized, beside the count.
+  unit?: string | null;
 };
 
 export type BillingV2Overview = {
@@ -82,7 +84,19 @@ export type BillingV2Overview = {
     identityLimit: number | null;
   };
   payment: BillingV2PaymentMethod;
-  billingDetails: { name: string; email: string } | null;
+  billingDetails: {
+    name: string;
+    email: string;
+    address: {
+      line1?: string | null;
+      line2?: string | null;
+      city?: string | null;
+      state?: string | null;
+      postalCode?: string | null;
+      country?: string | null;
+    } | null;
+    taxIds: { type: string; value: string }[];
+  } | null;
   invoices: BillingV2Invoice[];
   entitlements: Record<string, BillingV2Entitlement>;
 };
@@ -109,4 +123,47 @@ export type TCreateBillingV2CheckoutSessionDTO = {
 export type TAddBillingV2PaymentMethodDTO = {
   orgId: string;
   returnPath?: string;
+};
+
+export type BillingV2PreviewLine = {
+  description: string;
+  amount: number;
+  proration: boolean;
+};
+
+// prorationAmount is signed: positive is charged now (an add), negative is a credit toward the next
+// invoice (a removal). prorationDate is the timestamp the preview was computed at, for display only.
+export type BillingV2Preview = {
+  currency: string;
+  prorationAmount: number;
+  nextInvoiceTotal: number;
+  nextRecurringTotal: number;
+  prorationDate: number;
+  lines: BillingV2PreviewLine[];
+};
+
+export type BillingV2MutationResult = {
+  subscriptionId?: string;
+};
+
+export type TPreviewBillingV2ChangeDTO = {
+  orgId: string;
+  addProductId?: string;
+  cadence?: BillingV2Cadence;
+  removeProductId?: string;
+};
+
+export type TAddBillingV2ProductDTO = {
+  orgId: string;
+  productId: string;
+  cadence?: BillingV2Cadence;
+};
+
+export type TRemoveBillingV2ProductDTO = {
+  orgId: string;
+  productId: string;
+};
+
+export type TBillingV2LifecycleDTO = {
+  orgId: string;
 };

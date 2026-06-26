@@ -63,6 +63,9 @@ export type BillingV2Entitlement = {
   entitled: boolean;
   limit?: number | null;
   used?: number;
+  // Singular noun for the limited dimension (e.g. "certificate"), resolved from the catalog so the
+  // UI can render the unit beside the count ("0 / 100 certificates").
+  unit?: string | null;
 };
 
 export type BillingV2Usage = {
@@ -82,7 +85,19 @@ export type BillingV2Overview = {
   interval: "month" | "year" | null;
   usage: BillingV2Usage;
   payment: BillingV2PaymentMethod;
-  billingDetails: { name: string; email: string } | null;
+  billingDetails: {
+    name: string;
+    email: string;
+    address: {
+      line1?: string | null;
+      line2?: string | null;
+      city?: string | null;
+      state?: string | null;
+      postalCode?: string | null;
+      country?: string | null;
+    } | null;
+    taxIds: { type: string; value: string }[];
+  } | null;
   invoices: BillingV2Invoice[];
   entitlements: Record<string, BillingV2Entitlement>;
 };
@@ -116,4 +131,45 @@ export type TAddBillingV2PaymentMethodDTO = {
   orgId: string;
   actor: OrgServiceActor;
   returnPath?: string;
+};
+
+export type BillingV2PreviewLine = {
+  description: string;
+  amount: number;
+  proration: boolean;
+};
+
+export type BillingV2Preview = {
+  currency: string;
+  prorationAmount: number;
+  nextInvoiceTotal: number;
+  nextRecurringTotal: number;
+  prorationDate: number;
+  lines: BillingV2PreviewLine[];
+};
+
+export type TPreviewBillingV2ChangeDTO = {
+  orgId: string;
+  actor: OrgServiceActor;
+  addProductId?: string;
+  cadence?: "monthly" | "annual";
+  removeProductId?: string;
+};
+
+export type TAddBillingV2ProductDTO = {
+  orgId: string;
+  actor: OrgServiceActor;
+  productId: string;
+  cadence?: "monthly" | "annual";
+};
+
+export type TRemoveBillingV2ProductDTO = {
+  orgId: string;
+  actor: OrgServiceActor;
+  productId: string;
+};
+
+export type TBillingV2SubscriptionLifecycleDTO = {
+  orgId: string;
+  actor: OrgServiceActor;
 };
