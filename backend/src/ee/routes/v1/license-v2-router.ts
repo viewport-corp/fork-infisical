@@ -24,7 +24,8 @@ const BillingV2DimSchema = z.object({
   noun: z.string(),
   monthly: z.number(),
   annual: z.number(),
-  included: z.number()
+  included: z.number(),
+  metered: z.boolean().optional()
 });
 
 const BillingV2CompareRowSchema = z.object({
