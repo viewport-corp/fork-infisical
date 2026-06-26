@@ -122,9 +122,7 @@ const PlansView = ({ prod, entitlement, cadence, onContact }: PlansViewProps) =>
           </div>
           {priceParts && (
             <div className="flex flex-col gap-0.5">
-              {priceParts.prefix && (
-                <span className="text-xs text-muted">{priceParts.prefix}</span>
-              )}
+              {priceParts.prefix && <span className="text-xs text-muted">{priceParts.prefix}</span>}
               <div className="flex flex-wrap items-baseline gap-1.5">
                 <span className="text-2xl font-semibold text-foreground">{priceParts.amount}</span>
                 <span className="text-xs text-muted">{priceParts.unit}</span>
