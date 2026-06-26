@@ -1,0 +1,71 @@
+# Viewport Dokploy deploy overlay for Infisical (sub-issue #408, Part of #404).
+# Department project: "Secrets KMS and Credential Vault".
+# Deploy ONLY on the NEW engine: DOCKER_HOST=unix:///var/run/docker-viewport.sock
+# via Dokploy at http://194.163.153.171:3001/ .
+#
+# Derived from upstream docker-compose.prod.yml (tracked via the 'upstream' remote).
+# Deviations from stock, required by Viewport guardrails:
+#   1. backend image PINNED to v0.161.9 (stock ships :latest with a 'PIN THIS' comment).
+#   2. redis PINNED to redis:7-alpine (stock uses bare 'redis' = :latest).
+#   3. NO 'ports:' / NO host publishing -> backend uses 'expose' only (no :80/:443, no DNS this stage).
+#   4. All secrets sourced from Dokploy env/secrets via ${VAR} (names only, never committed).
+services:
+  backend:
+    container_name: infisical-backend
+    image: infisical/infisical:v0.161.9
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    environment:
+      - NODE_ENV=production
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - AUTH_SECRET=${AUTH_SECRET}
+      - DB_CONNECTION_URI=postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:6379
+      - SITE_URL=${SITE_URL}
+      - TELEMETRY_ENABLED=false
+    expose:
+      - "8080"
+    networks:
+      - infisical
+
+  redis:
+    container_name: infisical-redis
+    image: redis:7-alpine
+    restart: always
+    environment:
+      - ALLOW_EMPTY_PASSWORD=yes
+    volumes:
+      - redis_data:/data
+    networks:
+      - infisical
+
+  db:
+    container_name: infisical-db
+    image: postgres:14-alpine
+    restart: always
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - infisical
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready --username=$${POSTGRES_USER} && psql --username=$${POSTGRES_USER} --list"]
+      interval: 5s
+      timeout: 10s
+      retries: 10
+
+volumes:
+  pg_data:
+    driver: local
+  redis_data:
+    driver: local
+
+networks:
+  infisical:
