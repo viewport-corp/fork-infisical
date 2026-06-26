@@ -13,6 +13,8 @@ export type BillingV2Dim = {
   monthly: number;
   annual: number;
   included: number;
+  // When true, monthly/annual is a usage overage rate, not a buyer-selected quantity.
+  metered?: boolean;
 };
 
 export type BillingV2CompareRow = {

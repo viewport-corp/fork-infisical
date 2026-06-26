@@ -76,6 +76,12 @@ const toModel = (model: string): BillingV2Model => {
   return "usage";
 };
 
+// Price kinds we understand; an unknown kind is treated as non-purchasable, never sold as per_unit.
+const PER_UNIT_KIND = "per_unit";
+const METERED_KIND = "metered";
+const KNOWN_PRICE_KINDS: readonly string[] = [PER_UNIT_KIND, METERED_KIND];
+const isKnownPriceKind = (kind: string): boolean => KNOWN_PRICE_KINDS.includes(kind);
+
 const centsToDollars = (cents: number | null | undefined): number => {
   if (!cents) {
     return 0;
@@ -128,18 +134,24 @@ const normalizeCadence = (cadence: string | undefined): "monthly" | "annual" => 
   return "monthly";
 };
 
-// The paid self-serve plan (e.g. "pro"); the free tier is self-serve too but carries no prices.
+// The paid self-serve plan (e.g. "pro"); the free tier is self-serve too but carries no priced kinds.
 const findPaidSelfServePlan = (product: TCatalogProduct) =>
-  product.plans.find((plan) => plan.selfServe === true && plan.tier !== "free" && plan.prices.length > 0);
+  product.plans.find(
+    (plan) =>
+      plan.selfServe === true && plan.tier !== "free" && plan.prices.some((price) => isKnownPriceKind(price.kind))
+  );
 
 const toCatalogProduct = (product: TCatalogProduct): BillingV2CatalogProduct => {
   const paidSelfServePlan = findPaidSelfServePlan(product);
   const salesLedPlan = product.plans.find((plan) => plan.salesLed === true);
 
   // Fold the plan's per-dimension/per-cadence prices into the dim view the UI renders.
-  const priceByDim = new Map<string, { monthly: number; annual: number; included: number }>();
+  const priceByDim = new Map<string, { monthly: number; annual: number; included: number; metered: boolean }>();
   (paidSelfServePlan?.prices ?? []).forEach((price) => {
-    const entry = priceByDim.get(price.dimensionKey) ?? { monthly: 0, annual: 0, included: 0 };
+    if (!isKnownPriceKind(price.kind)) {
+      return;
+    }
+    const entry = priceByDim.get(price.dimensionKey) ?? { monthly: 0, annual: 0, included: 0, metered: false };
     if (price.cadence === "annual") {
       entry.annual = centsToDollars(price.unitAmountCents);
     } else {
@@ -147,6 +159,9 @@ const toCatalogProduct = (product: TCatalogProduct): BillingV2CatalogProduct => 
     }
     if (price.includedQuantity !== null && price.includedQuantity !== undefined) {
       entry.included = price.includedQuantity;
+    }
+    if (price.kind === METERED_KIND) {
+      entry.metered = true;
     }
     priceByDim.set(price.dimensionKey, entry);
   });
@@ -163,7 +178,8 @@ const toCatalogProduct = (product: TCatalogProduct): BillingV2CatalogProduct => 
       noun: dimension.noun,
       monthly: priced.monthly,
       annual: priced.annual,
-      included: priced.included
+      included: priced.included,
+      metered: priced.metered
     });
   });
 
@@ -213,18 +229,28 @@ const toCatalogProduct = (product: TCatalogProduct): BillingV2CatalogProduct => 
   };
 };
 
-// Translates a catalog product into the line items the checkout endpoint expects: its paid
-// self-serve plan plus the primary priced dimension for the chosen cadence at quantity 1.
+// Builds checkout line items: only per_unit dimensions get a quantity; metered and base are added server-side.
 const buildCheckoutItems = (product: TCatalogProduct, cadence: "monthly" | "annual"): TCheckoutLineItem[] | null => {
   const paidSelfServePlan = findPaidSelfServePlan(product);
   if (!paidSelfServePlan) {
     return null;
   }
 
-  const price = paidSelfServePlan.prices.find(
-    (candidate) => candidate.cadence === cadence && candidate.unitAmountCents > 0
+  const quantities: Record<string, number> = {};
+  const perUnitPrice = paidSelfServePlan.prices.find(
+    (candidate) => candidate.cadence === cadence && candidate.kind === PER_UNIT_KIND && candidate.unitAmountCents > 0
   );
-  if (!price) {
+  if (perUnitPrice) {
+    quantities[perUnitPrice.dimensionKey] = 1;
+  }
+
+  const hasMetered = paidSelfServePlan.prices.some(
+    (candidate) => candidate.cadence === cadence && candidate.kind === METERED_KIND
+  );
+  const baseForCadence =
+    cadence === "annual" ? paidSelfServePlan.basePriceAnnualCents : paidSelfServePlan.basePriceMonthlyCents;
+  const hasBase = baseForCadence !== null && baseForCadence !== undefined;
+  if (!perUnitPrice && !hasMetered && !hasBase) {
     return null;
   }
 
@@ -233,7 +259,7 @@ const buildCheckoutItems = (product: TCatalogProduct, cadence: "monthly" | "annu
       productId: product.id,
       plan: paidSelfServePlan.tier,
       cadence,
-      quantities: { [price.dimensionKey]: 1 }
+      quantities
     }
   ];
 };

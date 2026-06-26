@@ -18,10 +18,11 @@ import {
 } from "@app/components/v3";
 import { BillingV2Cadence, BillingV2CatalogProduct, BillingV2Entitlement } from "@app/hooks/api";
 
-import { cadenceWord, fmtMoney, unitPrice } from "../billing-v2-data";
+import { cadenceWord, fmtMoney, pluralizeUnit, unitPrice } from "../billing-v2-data";
 import { ActiveBadge, ProductIcon } from "./shared";
 
-type ProPriceParts = { amount: string; unit: string } | null;
+// prefix/note carry the usage-based framing for metered dims; undefined for per_unit and flat prices.
+type ProPriceParts = { amount: string; unit: string; prefix?: string; note?: string } | null;
 
 const proPriceParts = (prod: BillingV2CatalogProduct, cadence: BillingV2Cadence): ProPriceParts => {
   if (prod.model === "flat" || prod.model === "limit") {
@@ -36,10 +37,18 @@ const proPriceParts = (prod: BillingV2CatalogProduct, cadence: BillingV2Cadence)
   if (!dimension) {
     return null;
   }
-  return {
+
+  const parts: ProPriceParts = {
     amount: fmtMoney(unitPrice(dimension, cadence), 2),
     unit: `/ ${dimension.noun} / ${cadenceWord(cadence)}`
   };
+  if (dimension.metered) {
+    parts.note = "Usage-based";
+    if (dimension.included > 0) {
+      parts.prefix = `First ${dimension.included.toLocaleString()} ${pluralizeUnit(dimension.noun)} included, then`;
+    }
+  }
+  return parts;
 };
 
 const renderCompareCell = (value: string | boolean) => {
@@ -112,9 +121,15 @@ const PlansView = ({ prod, entitlement, cadence, onContact }: PlansViewProps) =>
             )}
           </div>
           {priceParts && (
-            <div className="flex flex-wrap items-baseline gap-1.5">
-              <span className="text-2xl font-semibold text-foreground">{priceParts.amount}</span>
-              <span className="text-xs text-muted">{priceParts.unit}</span>
+            <div className="flex flex-col gap-0.5">
+              {priceParts.prefix && (
+                <span className="text-xs text-muted">{priceParts.prefix}</span>
+              )}
+              <div className="flex flex-wrap items-baseline gap-1.5">
+                <span className="text-2xl font-semibold text-foreground">{priceParts.amount}</span>
+                <span className="text-xs text-muted">{priceParts.unit}</span>
+                {priceParts.note && <Badge variant="neutral">{priceParts.note}</Badge>}
+              </div>
             </div>
           )}
           {prod.pro?.proFeature && <div className="text-xs text-accent">{prod.pro.proFeature}</div>}
